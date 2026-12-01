@@ -15,7 +15,7 @@ from openai import (
 )
 from pydantic import ValidationError
 
-from app.core.config import settings
+from app.core.config import provider_for, settings
 from app.schemas.ai import AIModelProfileRead, AnswerEvaluation, GeneratedQuestion
 
 logger = logging.getLogger("app.ai")
@@ -34,6 +34,10 @@ REQUEST_TIMEOUT_SECONDS = 60
 # The end-of-interview evaluation reasons over the whole transcript and regularly needs
 # ~60s. At the conversational timeout it was cut off and retried, doubling the wait.
 EVAL_TIMEOUT_SECONDS = 150
+# Groq and Gemini finish the same evaluation in ~6s. When one stalls (seen: gemini-3.5-flash
+# hanging the full 150s under load), the next model should get its turn far sooner.
+FAST_EVAL_TIMEOUT_SECONDS = 45
+FAST_TURN_TIMEOUT_SECONDS = 15
 
 IMAGE_CAPTION_SCREEN = (
     "[Attached: a screenshot of the candidate's shared screen, taken as they finished speaking. "
@@ -47,8 +51,53 @@ def openrouter_reasoning(effort: str) -> dict[str, Any]:
     return {"reasoning": {"effort": effort, "exclude": True}}
 
 
+def groq_reasoning(effort: str, model: str) -> dict[str, Any] | None:
+    """Groq's reasoning controls differ per model family and reject options they don't know."""
+    quick = effort in ("none", "minimal")
+    if "gpt-oss" in model:
+        # gpt-oss always thinks a little; "low" is its floor. Keep the thinking out of the reply.
+        return {"reasoning_effort": "low" if quick else effort, "include_reasoning": False}
+    if "qwen" in model:
+        return {"reasoning_effort": "none" if quick else "default", "reasoning_format": "hidden"}
+    return None
+
+
+def gemini_reasoning(effort: str) -> dict[str, Any]:
+    # Current Gemini models can't switch thinking off, and gemini-flash-latest also rejects
+    # "minimal" with a 400 (measured Dec 2026). "low" is the fastest level every one accepts.
+    return {"reasoning_effort": "low" if effort in ("none", "minimal") else effort}
+
+
+# Audio container by magic bytes. Chrome/Firefox record WebM, Safari MP4; Whisper endpoints
+# pick the decoder from the file name, so a Safari clip labelled .webm fails to decode.
+_AUDIO_SIGNATURES: tuple[tuple[int, bytes, str], ...] = (
+    (0, b"\x1a\x45\xdf\xa3", "turn.webm"),
+    (4, b"ftyp", "turn.mp4"),
+    (0, b"OggS", "turn.ogg"),
+    (0, b"RIFF", "turn.wav"),
+    (0, b"ID3", "turn.mp3"),
+)
+
+
+def audio_filename(audio_bytes: bytes) -> str:
+    for offset, signature, name in _AUDIO_SIGNATURES:
+        if audio_bytes[offset : offset + len(signature)] == signature:
+            return name
+    return "turn.webm"
+
+
 class EmptyCompletionError(RuntimeError):
     """The model returned no usable content (e.g. a reasoning model spent the whole budget thinking)."""
+
+
+class AIUnavailableError(RuntimeError):
+    """Every configured provider failed and offline mock answers are disabled (production)."""
+
+    def __init__(self, message: str = "The AI interviewer is temporarily unavailable. Please try again in a minute."):
+        super().__init__(message)
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 def completion_text(response: Any, model: str) -> str:
@@ -62,7 +111,9 @@ def completion_text(response: Any, model: str) -> str:
         error = (getattr(response, "model_extra", None) or {}).get("error")
         raise EmptyCompletionError(f"{model} returned no choices: {error}")
     content = choices[0].message.content
-    if not content or not content.strip():
+    # Some reasoning models put their thinking inline despite being asked to hide it.
+    content = _THINK_BLOCK.sub("", content or "")
+    if not content.strip():
         raise EmptyCompletionError(f"{model} returned an empty reply")
     return content.strip()
 
@@ -125,20 +176,32 @@ class OpenAIProvider(BaseLLMProvider):
         )
         self.model = model
         # Comma-separated fallback list: free vision models are often rate-limited, so the
-        # next one is tried before giving up on the picture.
-        self.vision_models = [m.strip() for m in (vision_model or settings.OPENAI_VISION_MODEL).split(",") if m.strip()]
-        self.supports_audio = not base_url or "openai.com" in base_url
-        self.is_openrouter = bool(base_url and "openrouter.ai" in base_url)
+        # next one is tried before giving up on the picture. "" means no vision model at all.
+        raw_vision = settings.OPENAI_VISION_MODEL if vision_model is None else vision_model
+        self.vision_models = [m.strip() for m in raw_vision.split(",") if m.strip()]
+        self.provider_name = provider_for(base_url)
+        self.supports_audio = self.provider_name in ("openai", "groq")
+        self.supports_speech = self.provider_name == "openai"
+        self.is_openrouter = self.provider_name == "openrouter"
+        self.eval_timeout = (
+            FAST_EVAL_TIMEOUT_SECONDS if self.provider_name in ("groq", "gemini") else EVAL_TIMEOUT_SECONDS
+        )
 
     @property
-    def vision_model(self) -> str:
-        return self.vision_models[0]
+    def vision_model(self) -> str | None:
+        return self.vision_models[0] if self.vision_models else None
 
-    def _reasoning(self, effort: str) -> dict[str, Any] | None:
-        return openrouter_reasoning(effort) if self.is_openrouter else None
+    def _reasoning(self, effort: str, model: str | None = None) -> dict[str, Any] | None:
+        if self.provider_name == "openrouter":
+            return openrouter_reasoning(effort)
+        if self.provider_name == "groq":
+            return groq_reasoning(effort, model or self.model)
+        if self.provider_name == "gemini":
+            return gemini_reasoning(effort)
+        return None
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
-        response = self.client.with_options(timeout=EVAL_TIMEOUT_SECONDS, max_retries=0).chat.completions.create(
+        response = self.client.with_options(timeout=self.eval_timeout, max_retries=0).chat.completions.create(
             model=self.model,
             temperature=0.2,
             max_tokens=MAX_JSON_TOKENS,
@@ -164,11 +227,11 @@ class OpenAIProvider(BaseLLMProvider):
             if model in self._text_only_models:
                 continue
             try:
-                response = self.client.with_options(timeout=EVAL_TIMEOUT_SECONDS, max_retries=0).chat.completions.create(
+                response = self.client.with_options(timeout=self.eval_timeout, max_retries=0).chat.completions.create(
                     model=model,
                     temperature=0.2,
                     max_tokens=MAX_JSON_TOKENS,
-                    extra_body=self._reasoning(settings.AI_REASONING_VISION),
+                    extra_body=self._reasoning(settings.AI_REASONING_VISION, model),
                     messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": content}],
                 )
                 result = parse_json_content(completion_text(response, model))
@@ -187,9 +250,8 @@ class OpenAIProvider(BaseLLMProvider):
         # Without the hint Whisper guesses the language per utterance and often mis-detects
         # short Arabic answers as English, returning transliterated nonsense.
         extra = {"language": language} if language else {}
-        result = self.client.audio.transcriptions.create(
-            model="whisper-1", file=(filename, audio_bytes), **extra
-        )
+        model = settings.GROQ_TRANSCRIPTION_MODEL if self.provider_name == "groq" else "whisper-1"
+        result = self.client.audio.transcriptions.create(model=model, file=(filename, audio_bytes), **extra)
         return result.text
 
     def converse(
@@ -232,11 +294,16 @@ class OpenAIProvider(BaseLLMProvider):
         return None
 
     def _complete_reply(self, model: str, messages: list[dict[str, Any]], effort: str) -> str:
-        response = self.client.chat.completions.create(
+        client = self.client
+        if self.provider_name in ("groq", "gemini"):
+            # These answer a spoken turn in 1-3s; one that stalls (flash-lite once took 58s on
+            # a screenshot) hands over to the next model instead of freezing the call.
+            client = client.with_options(timeout=FAST_TURN_TIMEOUT_SECONDS, max_retries=0)
+        response = client.chat.completions.create(
             model=model,
             temperature=0.6,
             max_tokens=MAX_REPLY_TOKENS,
-            extra_body=self._reasoning(effort),
+            extra_body=self._reasoning(effort, model),
             messages=messages,
         )
         return completion_text(response, model)
@@ -394,8 +461,8 @@ class AIService:
         self.provider = provider
         self.preferred_profile_id = preferred_profile_id
 
-        if provider is None and not self._available_profiles():
-            logger.warning("OPENAI_API_KEY is not configured; using MockLLMProvider")
+        if provider is None and not self._available_profiles() and settings.mock_fallback_enabled:
+            logger.warning("No AI provider key is configured; using MockLLMProvider")
             self.provider = MockLLMProvider()
 
     @staticmethod
@@ -410,21 +477,38 @@ class AIService:
                     is_available=bool(profile.get("api_key")),
                 )
             )
-        if not profiles:
+        if not profiles and settings.mock_fallback_enabled:
             profiles.append(AIModelProfileRead(id="mock", label="Mock local AI", model="mock", is_available=True))
         return profiles
+
+    @staticmethod
+    def _provider_of(profile: dict[str, str | None]) -> str:
+        return str(profile.get("provider") or provider_for(profile.get("base_url")))
 
     def _available_profiles(self) -> list[dict[str, str | None]]:
         return [profile for profile in settings.ai_model_profiles if profile.get("api_key")]
 
-    def _ordered_profiles(self) -> list[dict[str, str | None]]:
-        profiles = self._available_profiles()
+    def _ordered_profiles(self, purpose: str = "chat") -> list[dict[str, str | None]]:
+        """Configured profiles in the order to try them for this kind of call.
+
+        The job's chosen profile always goes first; the rest follow the provider order set
+        for the purpose ("chat" for spoken turns, "eval" for long JSON reports).
+        """
+        order_setting = settings.AI_EVAL_PROVIDER_ORDER if purpose == "eval" else settings.AI_CHAT_PROVIDER_ORDER
+        order = [name.strip() for name in order_setting.split(",") if name.strip()]
+
+        def rank(profile: dict[str, str | None]) -> int:
+            name = self._provider_of(profile)
+            return order.index(name) if name in order else len(order)
+
+        profiles = sorted(self._available_profiles(), key=rank)  # stable: keeps each provider's model order
         if not self.preferred_profile_id:
             return profiles
 
         selected = [profile for profile in profiles if profile["id"] == self.preferred_profile_id]
         fallback = [profile for profile in profiles if profile["id"] != self.preferred_profile_id]
-        return selected + (fallback if settings.AI_FALLBACK_ENABLED else [])
+        # A preferred profile that no longer exists (key removed) must not leave nothing to try.
+        return selected + (fallback if settings.AI_FALLBACK_ENABLED or not selected else [])
 
     @staticmethod
     def _build_provider(profile: dict[str, str | None]) -> "OpenAIProvider":
@@ -439,10 +523,7 @@ class AIService:
         if self.provider is not None:
             return self.provider.complete_json(system_prompt, user_prompt)
 
-        profiles = self._ordered_profiles()
-        if not profiles:
-            return MockLLMProvider().complete_json(system_prompt, user_prompt)
-
+        profiles = self._ordered_profiles("eval")
         last_error: Exception | None = None
         for profile in profiles:
             try:
@@ -465,18 +546,36 @@ class AIService:
                     exc,
                 )
 
-        # A configured provider can still be unavailable (for example, an
-        # expired key or exhausted provider credits). In local/demo mode the
-        # application should remain usable instead of failing the whole
-        # interview creation request.
-        if last_error is not None:
-            if settings.AI_FALLBACK_ENABLED:
+        # A configured provider can still be unavailable (expired key, exhausted quota).
+        # Locally the app stays usable on canned answers; in production that would be a
+        # fabricated result, so the caller gets an error instead.
+        if settings.mock_fallback_enabled:
+            if profiles:
                 logger.warning("All AI profiles failed; using MockLLMProvider for this request")
-                return MockLLMProvider().complete_json(system_prompt, user_prompt)
-            raise last_error
-        return MockLLMProvider().complete_json(system_prompt, user_prompt)
+            return MockLLMProvider().complete_json(system_prompt, user_prompt)
+        raise AIUnavailableError() from last_error
 
-    def transcribe_audio(self, audio_bytes: bytes, filename: str, language: str | None = None) -> str:
+    def has_transcription(self) -> bool:
+        """Whether a server-side speech-to-text provider (Groq or OpenAI Whisper) is configured."""
+        if self.provider is not None:
+            return isinstance(self.provider, OpenAIProvider) and self.provider.supports_audio
+        return bool(self._transcription_profiles())
+
+    def _transcription_profiles(self) -> list[dict[str, str | None]]:
+        # One attempt per account: all profiles of one provider share the same Whisper quota.
+        seen: set[tuple[str, str | None]] = set()
+        profiles = []
+        for profile in self._ordered_profiles():
+            if self._provider_of(profile) not in ("groq", "openai"):
+                continue
+            account = (str(profile.get("base_url")), profile.get("api_key"))
+            if account not in seen:
+                seen.add(account)
+                profiles.append(profile)
+        return profiles
+
+    def transcribe_audio(self, audio_bytes: bytes, filename: str | None = None, language: str | None = None) -> str:
+        filename = filename or audio_filename(audio_bytes)
         if self.provider is not None:
             if isinstance(self.provider, OpenAIProvider) and self.provider.supports_audio:
                 try:
@@ -485,10 +584,10 @@ class AIService:
                     raise RuntimeError("Voice transcription failed") from exc
             raise RuntimeError("Voice transcription is unavailable for the configured AI provider")
 
-        profiles = [p for p in self._available_profiles() if not p.get("base_url") or "openai.com" in str(p.get("base_url"))]
+        profiles = self._transcription_profiles()
         if not profiles:
             raise RuntimeError(
-                "Voice transcription is unavailable - configure an OpenAI API key or type your answer manually"
+                "Voice transcription is unavailable - configure a Groq or OpenAI API key or type your answer manually"
             )
 
         last_error: Exception | None = None
@@ -513,16 +612,19 @@ class AIService:
             return self.provider.converse(messages, image_data_url, image_caption)
 
         profiles = self._ordered_profiles()
-        if not profiles:
-            return MockLLMProvider().converse(messages, image_data_url)
+        if image_data_url:
+            # The screenshot goes to the first profile that can see (Groq can't); it walks its
+            # vision models and, failing them, answers from the words. Later profiles answer
+            # from the words only - retrying the same shared, rate-limited vision models per
+            # profile would only add delay.
+            vision = next((p for p in profiles if p.get("vision_model") != ""), None)
+            if vision is not None:
+                profiles = [vision, *(p for p in profiles if p is not vision)]
 
         last_error: Exception | None = None
         for index, profile in enumerate(profiles):
             try:
                 provider = self._build_provider(profile)
-                # The first profile already walked every vision model; if it still failed,
-                # retrying the same (shared, rate-limited) vision models per profile only
-                # adds delay - later profiles answer from the words.
                 image = image_data_url if index == 0 else None
                 return provider.converse(messages, image, image_caption)
             except (RateLimitError, APITimeoutError, APIConnectionError, APIError, EmptyCompletionError) as exc:
@@ -533,12 +635,11 @@ class AIService:
                     exc,
                 )
 
-        if last_error is not None:
-            if settings.AI_FALLBACK_ENABLED:
+        if settings.mock_fallback_enabled:
+            if profiles:
                 logger.warning("All AI profiles failed; using MockLLMProvider for this conversation turn")
-                return MockLLMProvider().converse(messages, image_data_url)
-            raise last_error
-        return MockLLMProvider().converse(messages, image_data_url)
+            return MockLLMProvider().converse(messages, image_data_url)
+        raise AIUnavailableError() from last_error
 
     def analyze_images_json(self, system_prompt: str, user_prompt: str, images: list[str]) -> dict[str, Any] | None:
         """Vision analysis over several images, or None when no configured model can do it.
@@ -546,9 +647,11 @@ class AIService:
         Unlike the other calls there is no offline fallback: inventing observations about
         a person from pictures nobody looked at would be worse than reporting none.
         """
-        providers: list[BaseLLMProvider] = (
-            [self.provider] if self.provider is not None else [self._build_provider(p) for p in self._ordered_profiles()[:1]]
-        )
+        if self.provider is not None:
+            providers: list[BaseLLMProvider] = [self.provider]
+        else:
+            vision = [p for p in self._ordered_profiles() if p.get("vision_model") != ""]
+            providers = [self._build_provider(p) for p in vision[:1]]
         for provider in providers:
             if not isinstance(provider, OpenAIProvider):
                 continue
@@ -572,11 +675,7 @@ class AIService:
                 logger.warning("Configured AI provider failed speech synthesis; falling back to no audio")
                 return b""
 
-        profiles = [p for p in self._available_profiles() if not p.get("base_url") or "openai.com" in str(p.get("base_url"))]
-        if not profiles:
-            return MockLLMProvider().speak(text)
-
-        for profile in profiles:
+        for profile in [p for p in self._available_profiles() if self._provider_of(p) == "openai"]:
             try:
                 provider = self._build_provider(profile)
                 return provider.speak(text)
@@ -611,8 +710,10 @@ class AIService:
         result = self._complete_json_with_fallback(system_prompt, user_prompt)
         try:
             return AnswerEvaluation.model_validate(result)
-        except ValidationError:
+        except ValidationError as exc:
             # Valid JSON in the wrong shape - common with free models that ignore the schema.
+            if not settings.mock_fallback_enabled:
+                raise AIUnavailableError() from exc
             logger.warning("AI evaluation had an unexpected shape; using the offline evaluator")
             return AnswerEvaluation.model_validate(MockLLMProvider().complete_json(system_prompt, user_prompt))
 
@@ -637,7 +738,9 @@ class AIService:
         try:
             questions = result["questions"] if isinstance(result, dict) else result
             return [GeneratedQuestion.model_validate(item) for item in questions]
-        except (KeyError, TypeError, ValidationError):
+        except (KeyError, TypeError, ValidationError) as exc:
+            if not settings.mock_fallback_enabled:
+                raise AIUnavailableError() from exc
             logger.warning("AI question set had an unexpected shape; using the offline question set")
             fallback = MockLLMProvider().complete_json(system_prompt, user_prompt)
             return [GeneratedQuestion.model_validate(item) for item in fallback["questions"]]

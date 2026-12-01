@@ -64,6 +64,10 @@ export function useInterviewCallState({
   captureCameraFrameRef.current = captureCameraFrame;
 
   const [liveText, setLiveText] = useState("");
+  // Set by the server on connect: it can run Whisper on the recorded answer, which beats the
+  // browser's recognizer (Arabic especially). The browser transcript then only rides along as
+  // a fallback and still powers the live captions.
+  const serverTranscriptionRef = useRef(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
   // Assigned once the VAD exists further down; the player callbacks only fire later.
@@ -102,6 +106,9 @@ export function useInterviewCallState({
       onError: (message) => dispatch({ type: "socket_error", message }),
       onOpen: () => {},
       onClose: () => dispatch({ type: "socket_closed" }),
+      onConfig: ({ serverTranscription }) => {
+        serverTranscriptionRef.current = serverTranscription;
+      },
     },
     speechLang,
   );
@@ -143,7 +150,11 @@ export function useInterviewCallState({
       // Only while screen sharing: the screenshot routes this turn to a vision model.
       const frame = captureScreenFrameRef.current?.();
       if (frame) socket.sendFrame(frame);
-      if (input.text) {
+      if (serverTranscriptionRef.current && input.audioBlob && input.audioBlob.size > 0) {
+        const audioBlob = input.audioBlob;
+        if (input.text) socket.sendBrowserText(input.text);
+        audioBlob.arrayBuffer().then((buf) => socket.sendAudio(buf));
+      } else if (input.text) {
         socket.sendUserText(input.text);
       } else if (input.audioBlob) {
         input.audioBlob.arrayBuffer().then((buf) => socket.sendAudio(buf));
@@ -250,7 +261,9 @@ export function useInterviewCallState({
   const endTurn = useCallback(async () => {
     if (stateRef.current.call !== "candidate_speaking") return;
     const [recognizedText, blob] = await Promise.all([stopRecognitionAndGetFinalText(), stopCaptureAndGetBlob()]);
-    if (recognizedText.trim()) {
+    if (serverTranscriptionRef.current && blob.size > 0) {
+      dispatch({ type: "speech_end", text: recognizedText.trim() || undefined, audioBlob: blob });
+    } else if (recognizedText.trim()) {
       dispatch({ type: "speech_end", text: recognizedText.trim() });
     } else if (blob.size > 0) {
       dispatch({ type: "speech_end", audioBlob: blob });

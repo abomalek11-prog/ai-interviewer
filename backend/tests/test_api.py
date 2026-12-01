@@ -118,6 +118,8 @@ def test_live_interview_websocket_round_trip(client, auth_headers, candidate):
     token = auth_headers["Authorization"].removeprefix("Bearer ")
 
     with client.websocket_connect(f"/api/v1/interviews/{session['id']}/live?token={token}&lang=ar-SA") as ws:
+        # No Groq/OpenAI key in the test env, so the client keeps its own speech recognition.
+        assert ws.receive_json() == {"type": "config", "server_transcription": False}
         opening = ws.receive_json()
         assert opening["type"] == "ai_text"
         assert "مرحب" in opening["text"]  # greeting already in the handshake language
