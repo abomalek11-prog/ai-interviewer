@@ -23,6 +23,10 @@ services:
       # Asked for in the dashboard when the Blueprint is created - never committed.
       - key: DATABASE_URL
         sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
       - key: OPENROUTER_API_KEY
         sync: false
       - key: OPENROUTER_MODELS

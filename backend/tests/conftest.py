@@ -8,6 +8,8 @@ os.environ.update(
         "DATABASE_URL": "sqlite://",
         "OPENAI_API_KEY": "",
         "OPENROUTER_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "GEMINI_API_KEY": "",
         "AI_MODEL_PROFILES": "",
         "SMTP_HOST": "",
         "SECRET_KEY": "test-secret-key-not-for-production",

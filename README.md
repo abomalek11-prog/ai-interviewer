@@ -88,7 +88,10 @@ Key configuration variables in `.env`:
 |---|---|---|
 | `DATABASE_URL` | SQLAlchemy Connection URI | `sqlite:///./dev.db` |
 | `SECRET_KEY` | JWT Secret Key | *Set a long random string* |
-| `OPENROUTER_API_KEY` | OpenRouter key (free models available); tried before OpenAI | `""` |
+| `GROQ_API_KEY` | Groq key (free): fast spoken turns + Whisper speech-to-text | `""` |
+| `GEMINI_API_KEY` | Google Gemini key (free tier): screen/webcam vision + final evaluation | `""` |
+| `AI_MOCK_FALLBACK` | Canned offline answers when every provider fails; unset = on in dev, off in production | unset |
+| `OPENROUTER_API_KEY` | OpenRouter key (free models available); last-resort fallback | `""` |
 | `OPENROUTER_MODELS` | Comma-separated models, tried in order on rate limits / errors | `nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3-super-120b-a12b:free,openrouter/free` |
 | `OPENAI_API_KEY` | OpenAI API Key (optional fallback; also enables Whisper STT + TTS voice) | `""` |
 | `OPENAI_MODEL` | Default LLM model | `gpt-4.1-mini` |
@@ -123,8 +126,10 @@ cd frontend && npm test
 
 The backend suite runs fully offline (in-memory SQLite, no AI keys).
 
-> **Voice with OpenRouter:** OpenRouter has no speech endpoints, so the live interview uses the
-> browser's own speech recognition and speech synthesis - use Chrome or Edge.
+> **Voice:** with a Groq (or OpenAI) key, answers are transcribed server-side by Whisper and work in
+> every browser; the browser's own recognizer still drives the live captions and is the fallback.
+> Without one, transcription relies on the browser alone - use Chrome or Edge. The interviewer's voice
+> is the browser's speech synthesis unless an OpenAI key enables OpenAI TTS.
 
 ---
 

@@ -11,6 +11,8 @@ interface LiveInterviewSocketCallbacks {
   onError: (message: string) => void;
   onOpen: () => void;
   onClose: () => void;
+  /** Server capabilities, sent once right after connecting. */
+  onConfig?: (config: { serverTranscription: boolean }) => void;
 }
 
 /**
@@ -53,6 +55,9 @@ export function useLiveInterviewSocket(
           return;
         }
         switch (payload.type) {
+          case "config":
+            callbacksRef.current.onConfig?.({ serverTranscription: payload.server_transcription === true });
+            break;
           case "ai_text":
             callbacksRef.current.onAiText(String(payload.text ?? ""));
             break;
@@ -110,6 +115,12 @@ export function useLiveInterviewSocket(
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "user_text", text }));
   }, []);
 
+  /** The browser's own transcript of the audio turn that follows - the server's fallback if Whisper fails. */
+  const sendBrowserText = useCallback((text: string) => {
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "browser_text", text }));
+  }, []);
+
   const sendAudio = useCallback((bytes: ArrayBuffer | ArrayBufferView) => {
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) ws.send(bytes as BufferSource);
@@ -127,5 +138,5 @@ export function useLiveInterviewSocket(
 
   const isOpen = useCallback(() => wsRef.current?.readyState === WebSocket.OPEN, []);
 
-  return { sendFrame, sendCameraFrame, sendUserText, sendAudio, sendEnd, sendLanguage, isOpen };
+  return { sendFrame, sendCameraFrame, sendUserText, sendBrowserText, sendAudio, sendEnd, sendLanguage, isOpen };
 }
