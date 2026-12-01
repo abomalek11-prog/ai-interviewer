@@ -6,6 +6,20 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def provider_for(base_url: str | None) -> str:
+    """Which gateway a base URL points at; decides request options and audio support."""
+    if not base_url or "api.openai.com" in base_url:
+        return "openai"
+    for marker, name in (
+        ("openrouter.ai", "openrouter"),
+        ("groq.com", "groq"),
+        ("generativelanguage.googleapis.com", "gemini"),
+    ):
+        if marker in base_url:
+            return name
+    return "custom"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -61,6 +75,38 @@ class Settings(BaseSettings):
         "dots-studio/dots-3-note-preview:free"
     )
 
+    # Groq (OpenAI-compatible, free tier, no card): very fast chat on its LPUs plus Whisper
+    # speech-to-text. No image input, so screen-share turns go to a vision-capable profile.
+    # Free plan (Dec 2026): ~30 RPM / 8K TPM per chat model, 20 RPM / 2K RPD for Whisper.
+    GROQ_API_KEY: str | None = None
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_MODELS: str = "openai/gpt-oss-120b,openai/gpt-oss-20b"
+    GROQ_TRANSCRIPTION_MODEL: str = "whisper-large-v3"
+
+    # Google Gemini through its OpenAI-compatible endpoint (free tier). Multimodal, with a far
+    # larger token budget than Groq's free plan, so it also handles the long evaluation call.
+    # The "-latest" aliases follow Google's current Flash models instead of pinning a version.
+    GEMINI_API_KEY: str | None = None
+    GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    # Text/eval order: strongest first. The flash alias is often overloaded (503 "high demand")
+    # on the free tier; flash-lite then wrote a sound evaluation in ~6s, while the pinned
+    # gemini-3.5-flash once hung until timeout, so it is the last resort.
+    GEMINI_MODELS: str = "gemini-flash-latest,gemini-flash-lite-latest,gemini-3.5-flash"
+    # Screen-share turns are spoken replies, so speed wins: flash-lite read a code screenshot
+    # and found the SQL injection in ~1s, flash took 5s+ when it answered at all.
+    GEMINI_VISION_MODELS: str = "gemini-flash-lite-latest,gemini-3.5-flash,gemini-flash-latest"
+
+    # Which provider is tried first for each kind of call; unlisted providers come last.
+    # Spoken turns want the lowest latency (Groq); the end-of-interview evaluation reads the
+    # whole transcript, which would blow Groq's 8K tokens/minute free budget (Gemini).
+    AI_CHAT_PROVIDER_ORDER: str = "groq,gemini,openrouter,openai,custom"
+    AI_EVAL_PROVIDER_ORDER: str = "gemini,openai,openrouter,groq,custom"
+
+    # Canned offline replies/scores when every provider fails. Fine for local demos, but in
+    # production it would hand recruiters a fake evaluation as if it were real. Unset means
+    # on outside production and off in it.
+    AI_MOCK_FALLBACK: bool | None = None
+
     # OpenRouter reasoning effort per kind of call (none|minimal|low|medium|high). Thinking
     # was the bulk of the delay: a spoken turn took 10-20s at "low" and 1-3s at "none".
     AI_REASONING_CHAT: str = "none"
@@ -101,6 +147,12 @@ class Settings(BaseSettings):
         if self.ENVIRONMENT == "production" and self.SECRET_KEY == "change-me":
             raise ValueError("SECRET_KEY must be set to a long random value when ENVIRONMENT=production")
         return self
+
+    @property
+    def mock_fallback_enabled(self) -> bool:
+        if self.AI_MOCK_FALLBACK is not None:
+            return self.AI_MOCK_FALLBACK
+        return self.ENVIRONMENT != "production"
 
     @cached_property
     def cors_origins(self) -> list[str]:
@@ -188,6 +240,42 @@ class Settings(BaseSettings):
                 }
                 for model in models
             ]
+
+        def model_list(raw: str) -> list[str]:
+            return [m.strip() for m in raw.split(",") if m.strip()]
+
+        free_profiles: list[dict[str, str | None]] = []
+        if self.GROQ_API_KEY:
+            free_profiles += [
+                {
+                    "id": f"groq:{model}",
+                    "label": f"Groq - {model} (free)",
+                    "model": model,
+                    "vision_model": "",  # Groq serves no image-input model
+                    "api_key": self.GROQ_API_KEY,
+                    "base_url": self.GROQ_BASE_URL,
+                    "provider": "groq",
+                }
+                for model in model_list(self.GROQ_MODELS)
+            ]
+        if self.GEMINI_API_KEY:
+            gemini_models = model_list(self.GEMINI_MODELS)
+            free_profiles += [
+                {
+                    "id": f"gemini:{model}",
+                    "label": f"Google Gemini - {model} (free)",
+                    "model": model,
+                    "vision_model": self.GEMINI_VISION_MODELS,
+                    "api_key": self.GEMINI_API_KEY,
+                    "base_url": self.GEMINI_BASE_URL,
+                    "provider": "gemini",
+                }
+                for model in gemini_models
+            ]
+        profiles[:0] = free_profiles
+
+        for profile in profiles:
+            profile.setdefault("provider", provider_for(profile.get("base_url")))
 
         deduped: dict[str, dict[str, str | None]] = {}
         for profile in profiles:

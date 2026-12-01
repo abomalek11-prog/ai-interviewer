@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, st
 
 from app.models.enums import SessionMode
 from app.schemas.interview import AnswerSubmit, SessionCreate, SessionRead, SessionSummary
+from app.services.ai_service import AIUnavailableError
 from app.services.interview_service import InterviewService
 from app.services.live_interview_service import LiveInterviewService
 from app.utils.dependencies import CurrentUser, CurrentWsUser, DbSession
@@ -95,11 +96,17 @@ async def live_interview_ws(websocket: WebSocket, session_id: str, db: DbSession
     # freeze every other open interview (and health checks) on this worker for that long,
     # so each goes to a thread. The DB session is only ever used by one call at a time.
     try:
+        # Lets the client send its recorded audio for server-side Whisper (better than the
+        # browser's recognizer, Arabic especially, and works in every browser).
+        await websocket.send_json({"type": "config", "server_transcription": live_service.server_transcription})
+
         opening_text = await asyncio.to_thread(live_service.opening_message)
         await websocket.send_json({"type": "ai_text", "text": opening_text})
         await websocket.send_bytes(await asyncio.to_thread(live_service.synthesize, opening_text))
 
         pending_frame: str | None = None
+        # The browser's own transcript of the next audio turn, kept in case Whisper fails.
+        pending_browser_text: str | None = None
         while True:
             message = await websocket.receive()
 
@@ -119,6 +126,8 @@ async def live_interview_ws(websocket: WebSocket, session_id: str, db: DbSession
                     frame = _frame(payload)
                     if frame:
                         live_service.add_camera_frame(frame)
+                elif payload.get("type") == "browser_text":
+                    pending_browser_text = str(payload.get("text") or "")[:5000]
                 elif payload.get("type") == "lang":
                     live_service.set_language(str(payload.get("value") or ""))
                 elif payload.get("type") == "user_text":
@@ -144,11 +153,22 @@ async def live_interview_ws(websocket: WebSocket, session_id: str, db: DbSession
                 if not audio_bytes:
                     continue
 
-                turn = await asyncio.to_thread(live_service.handle_turn, audio_bytes, pending_frame)
+                turn = await asyncio.to_thread(
+                    live_service.handle_turn, audio_bytes, pending_frame, pending_browser_text
+                )
                 pending_frame = None
+                pending_browser_text = None
                 await _send_turn(websocket, live_service, turn)
     except WebSocketDisconnect:
         pass
+    except AIUnavailableError as exc:
+        # Only the opening greeting gets here (turns report outages as notices).
+        logger.warning("No AI provider could open session_id=%s", session_id)
+        try:
+            await websocket.send_json({"type": "error", "message": str(exc)})
+            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+        except Exception:
+            pass
     except Exception:
         logger.exception("Live interview websocket error for session_id=%s", session_id)
         try:

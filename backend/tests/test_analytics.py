@@ -30,7 +30,8 @@ def test_analytics_summary_counts_a_completed_interview(client, auth_headers):
     ).json()
     token = auth_headers["Authorization"].removeprefix("Bearer ")
     with client.websocket_connect(f"/api/v1/interviews/{session['id']}/live?token={token}") as ws:
-        ws.receive_json()
+        ws.receive_json()  # config
+        ws.receive_json()  # opening greeting
         ws.receive_bytes()
         ws.send_json({"type": "end"})
         ws.receive_json()

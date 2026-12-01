@@ -1,12 +1,14 @@
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.paths import UPLOADS_DIR
+from app.services.ai_service import AIUnavailableError
 
 
 def configure_logging() -> None:
@@ -42,6 +44,11 @@ def create_app() -> FastAPI:
     app.mount("/media", StaticFiles(directory=str(UPLOADS_DIR)), name="media")
 
     app.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+    @app.exception_handler(AIUnavailableError)
+    async def ai_unavailable_handler(_: Request, exc: AIUnavailableError) -> JSONResponse:
+        # Every AI provider failed and mock answers are off: a retryable outage, not a crash.
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "30"})
 
     @app.get("/health", tags=["health"])
     def health_check() -> dict[str, str]:

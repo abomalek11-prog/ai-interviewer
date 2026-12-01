@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models.enums import MessageRole, SessionStatus
 from app.models.interview import ConversationMessage, InterviewSession, SessionEvaluation
-from app.services.ai_service import IMAGE_CAPTION_SCREEN, AIService
+from app.services.ai_service import IMAGE_CAPTION_SCREEN, AIService, AIUnavailableError
 
 logger = logging.getLogger("app.live_interview")
 
@@ -178,19 +178,28 @@ class LiveInterviewService:
         self.db.commit()
         return ai_text
 
-    def handle_turn(self, audio_bytes: bytes, frame_data_url: str | None) -> dict[str, str | None]:
+    @property
+    def server_transcription(self) -> bool:
+        return self.ai_service.has_transcription()
+
+    def handle_turn(
+        self, audio_bytes: bytes, frame_data_url: str | None, browser_text: str | None = None
+    ) -> dict[str, str | None]:
+        """Transcribe the recorded answer server-side (Whisper), falling back to the browser's own transcript."""
         try:
-            candidate_text = self.ai_service.transcribe_audio(audio_bytes, "turn.webm", self.language_code)
+            candidate_text = self.ai_service.transcribe_audio(audio_bytes, language=self.language_code)
         except RuntimeError:
-            # No transcription provider configured. Do NOT fabricate a placeholder answer -
-            # that poisons the transcript and the final evaluation. Tell the client instead.
-            return {
-                "candidate_text": None,
-                "ai_text": None,
-                "error": "Server-side voice transcription is not configured. "
-                "Use a browser that supports speech recognition (Chrome/Edge), or configure an OpenAI API key "
-                "for server-side transcription (OpenRouter has no speech endpoint).",
-            }
+            if browser_text and browser_text.strip():
+                logger.warning("Server transcription failed for session_id=%s; using the browser transcript", self.session.id)
+                candidate_text = browser_text
+            else:
+                # Do NOT fabricate a placeholder answer - that poisons the transcript and
+                # the final evaluation. Ask the candidate to repeat instead.
+                return {
+                    "candidate_text": None,
+                    "ai_text": None,
+                    "error": "Sorry, your answer couldn't be transcribed. Please say it again.",
+                }
         return self._respond_to(candidate_text, frame_data_url)
 
     def handle_text_turn(self, candidate_text: str, frame_data_url: str | None) -> dict[str, str | None]:
@@ -201,16 +210,25 @@ class LiveInterviewService:
         if not candidate_text:
             return {"candidate_text": None, "ai_text": None, "error": "Empty answer - please try speaking again."}
 
-        self._persist(MessageRole.CANDIDATE, candidate_text)
-
-        messages = self._history_messages()
-        ai_text = to_spoken_text(
-            self.ai_service.converse(
+        # The answer is stored only together with a reply: if every AI provider is down, the
+        # candidate repeats it and the transcript holds no unanswered duplicate.
+        messages = [*self._history_messages(), {"role": "user", "content": candidate_text}]
+        try:
+            reply = self.ai_service.converse(
                 messages,
                 image_data_url=frame_data_url,
                 image_caption=IMAGE_CAPTION_SCREEN if frame_data_url else None,
             )
-        )
+        except AIUnavailableError:
+            logger.warning("No AI provider answered a turn for session_id=%s", self.session.id)
+            return {
+                "candidate_text": None,
+                "ai_text": None,
+                "error": "The interviewer didn't catch that because of a connection problem. "
+                "Please wait a few seconds and repeat your answer.",
+            }
+        ai_text = to_spoken_text(reply)
+        self._persist(MessageRole.CANDIDATE, candidate_text)
         self._persist(MessageRole.AI, ai_text)
         self.db.commit()
 
