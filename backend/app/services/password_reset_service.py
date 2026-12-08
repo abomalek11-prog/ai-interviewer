@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -8,6 +9,8 @@ from app.core.security import generate_otp_code, get_password_hash, hash_otp_cod
 from app.models.otp import PasswordResetOTP
 from app.models.user import User
 from app.services.email_service import EmailService
+
+logger = logging.getLogger("app.auth")
 
 
 class PasswordResetService:
@@ -29,7 +32,12 @@ class PasswordResetService:
         )
         self.db.add(otp)
         self.db.commit()
-        self.email_service.send_otp_email(user.email, code)
+        try:
+            self.email_service.send_otp_email(user.email, code)
+        except Exception:
+            # Answer exactly as for an unknown email: an error here, and only for real
+            # accounts, would tell anyone which addresses are registered.
+            logger.exception("Could not send the password reset code to user_id=%s", user.id)
 
     def _latest_valid_otp(self, user: User) -> PasswordResetOTP | None:
         return self.db.scalar(
