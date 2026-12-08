@@ -88,19 +88,22 @@ class Settings(BaseSettings):
     # The "-latest" aliases follow Google's current Flash models instead of pinning a version.
     GEMINI_API_KEY: str | None = None
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    # Text/eval order: strongest first. The flash alias is often overloaded (503 "high demand")
-    # on the free tier; flash-lite then wrote a sound evaluation in ~6s, while the pinned
-    # gemini-3.5-flash once hung until timeout, so it is the last resort.
-    GEMINI_MODELS: str = "gemini-flash-latest,gemini-flash-lite-latest,gemini-3.5-flash"
+    # Text/eval order. flash-lite leads: on the free tier the flash alias was overloaded in every
+    # test (503 "high demand", or no answer until the 45s cap - 54s for one production report),
+    # while flash-lite wrote every evaluation that was actually delivered, sound and in ~6-9s.
+    # The pinned gemini-3.5-flash once hung until timeout, so it is the last resort.
+    GEMINI_MODELS: str = "gemini-flash-lite-latest,gemini-flash-latest,gemini-3.5-flash"
     # Screen-share turns are spoken replies, so speed wins: flash-lite read a code screenshot
     # and found the SQL injection in ~1s, flash took 5s+ when it answered at all.
     GEMINI_VISION_MODELS: str = "gemini-flash-lite-latest,gemini-3.5-flash,gemini-flash-latest"
 
     # Which provider is tried first for each kind of call; unlisted providers come last.
-    # Spoken turns want the lowest latency (Groq); the end-of-interview evaluation reads the
-    # whole transcript, which would blow Groq's 8K tokens/minute free budget (Gemini).
+    # Spoken turns want the lowest latency (Groq). The end-of-interview evaluation reads the
+    # whole transcript, which can exceed Groq's 8K tokens/minute free budget, so Gemini leads;
+    # Groq still comes before the slow OpenRouter models, since it answers in ~2s and refuses
+    # an over-budget request at once instead of hanging.
     AI_CHAT_PROVIDER_ORDER: str = "groq,gemini,openrouter,openai,custom"
-    AI_EVAL_PROVIDER_ORDER: str = "gemini,openai,openrouter,groq,custom"
+    AI_EVAL_PROVIDER_ORDER: str = "gemini,groq,openai,openrouter,custom"
 
     # Canned offline replies/scores when every provider fails. Fine for local demos, but in
     # production it would hand recruiters a fake evaluation as if it were real. Unset means
