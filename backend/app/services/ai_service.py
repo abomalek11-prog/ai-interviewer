@@ -1,7 +1,9 @@
 import json
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 from openai import (
@@ -38,6 +40,8 @@ EVAL_TIMEOUT_SECONDS = 150
 # can hang instead (seen: two in a row each running out a 45s cap, a 124s report), so the
 # next model gets its turn much sooner.
 FAST_EVAL_TIMEOUT_SECONDS = 25
+# Scoring wants the same answer for the same transcript, not variety.
+EVAL_TEMPERATURE = 0.0
 FAST_TURN_TIMEOUT_SECONDS = 15
 
 IMAGE_CAPTION_SCREEN = (
@@ -201,10 +205,12 @@ class OpenAIProvider(BaseLLMProvider):
             return gemini_reasoning(effort)
         return None
 
-    def complete_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
+    def complete_json(
+        self, system_prompt: str, user_prompt: str, temperature: float = 0.2
+    ) -> dict[str, Any] | list[Any]:
         response = self.client.with_options(timeout=self.eval_timeout, max_retries=0).chat.completions.create(
             model=self.model,
-            temperature=0.2,
+            temperature=temperature,
             max_tokens=MAX_JSON_TOKENS,
             response_format={"type": "json_object"},
             extra_body=self._reasoning(settings.AI_REASONING_EVAL),
@@ -520,25 +526,36 @@ class AIService:
             vision_model=profile.get("vision_model"),
         )
 
-    def _complete_json_with_fallback(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | list[Any]:
-        if self.provider is not None:
-            return self.provider.complete_json(system_prompt, user_prompt)
+    # Errors that hand a JSON request over to the next profile instead of failing it.
+    _JSON_FALLBACK_ERRORS = (
+        RateLimitError,
+        APITimeoutError,
+        APIConnectionError,
+        APIError,
+        EmptyCompletionError,
+        json.JSONDecodeError,
+        ValidationError,
+    )
 
-        profiles = self._ordered_profiles("eval")
+    def _try_json_chain(
+        self,
+        profiles: list[dict[str, str | None]],
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = None,
+        want_dict: bool = False,
+    ) -> tuple[dict[str, Any] | list[Any] | None, Exception | None]:
+        """First usable JSON answer from these profiles in order, or (None, last error)."""
+        extra = {} if temperature is None else {"temperature": temperature}
         last_error: Exception | None = None
         for profile in profiles:
             try:
                 provider = self._build_provider(profile)
-                return provider.complete_json(system_prompt, user_prompt)
-            except (
-                RateLimitError,
-                APITimeoutError,
-                APIConnectionError,
-                APIError,
-                EmptyCompletionError,
-                json.JSONDecodeError,
-                ValidationError,
-            ) as exc:
+                result = provider.complete_json(system_prompt, user_prompt, **extra)
+                if want_dict and not isinstance(result, dict):
+                    raise EmptyCompletionError(f"{profile['model']} returned {type(result).__name__}, expected an object")
+                return result, None
+            except self._JSON_FALLBACK_ERRORS as exc:
                 last_error = exc
                 logger.warning(
                     "AI profile failed; trying fallback if available. profile_id=%s model=%s error=%s",
@@ -546,7 +563,86 @@ class AIService:
                     profile["model"],
                     exc,
                 )
+        return None, last_error
 
+    def _complete_json_with_fallback(
+        self, system_prompt: str, user_prompt: str, temperature: float | None = None
+    ) -> dict[str, Any] | list[Any]:
+        if self.provider is not None:
+            return self.provider.complete_json(system_prompt, user_prompt)
+
+        profiles = self._ordered_profiles("eval")
+        result, last_error = self._try_json_chain(profiles, system_prompt, user_prompt, temperature)
+        if result is not None:
+            return result
+        return self._json_unavailable(profiles, system_prompt, user_prompt, last_error)
+
+    def evaluate_with_panel(self, system_prompt: str, user_prompt: str) -> list[dict[str, Any]]:
+        """Independent JSON evaluations of the same prompt, preferred provider's first.
+
+        Asks the first AI_EVAL_PANEL_SIZE providers in the eval order side by side, each
+        through its own models. Once one answers, the others get
+        AI_EVAL_PANEL_GRACE_SECONDS more; whatever is in by then is returned. Only if the
+        whole panel fails do the remaining providers get a turn, one at a time.
+        """
+        if self.provider is not None:
+            result = self.provider.complete_json(system_prompt, user_prompt)
+            return [result] if isinstance(result, dict) else []
+
+        profiles = self._ordered_profiles("eval")
+        chains: dict[str, list[dict[str, str | None]]] = {}
+        for profile in profiles:
+            chains.setdefault(self._provider_of(profile), []).append(profile)
+        groups = list(chains.values())
+        size = max(1, settings.AI_EVAL_PANEL_SIZE)
+        panel, rest = groups[:size], [profile for group in groups[size:] for profile in group]
+
+        results: dict[int, dict[str, Any]] = {}
+        last_error: Exception | None = None
+        if len(panel) > 1:
+            pool = ThreadPoolExecutor(max_workers=len(panel))
+            futures: dict[Future, int] = {
+                pool.submit(self._try_json_chain, chain, system_prompt, user_prompt, EVAL_TEMPERATURE, True): index
+                for index, chain in enumerate(panel)
+            }
+            pending, deadline = set(futures), None
+            try:
+                while pending:
+                    timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                    if not done:
+                        logger.warning("Evaluation panel: %d member(s) still running, scoring without them", len(pending))
+                        break
+                    for future in done:
+                        result, error = future.result()
+                        if result is None:
+                            last_error = error
+                            continue
+                        results[futures[future]] = result
+                        if deadline is None:
+                            deadline = time.monotonic() + settings.AI_EVAL_PANEL_GRACE_SECONDS
+            finally:
+                # Never block on a hanging member; its thread ends at its own request timeout.
+                pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            rest = [profile for group in groups for profile in group]
+
+        if results:
+            return [results[index] for index in sorted(results)]
+
+        result, error = self._try_json_chain(rest, system_prompt, user_prompt, EVAL_TEMPERATURE, True)
+        if result is not None:
+            return [result]
+        result = self._json_unavailable(profiles, system_prompt, user_prompt, error or last_error)
+        return [result] if isinstance(result, dict) else []
+
+    def _json_unavailable(
+        self,
+        profiles: list[dict[str, str | None]],
+        system_prompt: str,
+        user_prompt: str,
+        last_error: Exception | None,
+    ) -> dict[str, Any] | list[Any]:
         # A configured provider can still be unavailable (expired key, exhausted quota).
         # Locally the app stays usable on canned answers; in production that would be a
         # fabricated result, so the caller gets an error instead.

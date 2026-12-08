@@ -23,6 +23,9 @@ _LANGUAGES: dict[str, tuple[str, str]] = {
 }
 _DEFAULT_LANGUAGE = ("English", "en")
 
+# Numeric fields of an evaluation report, averaged across the evaluation panel.
+_SCORE_KEYS = ("score", "correctness", "depth", "clarity", "terminology")
+
 
 def _clamp_score(value: object) -> int:
     try:
@@ -237,61 +240,36 @@ class LiveInterviewService:
     def synthesize(self, text: str) -> bytes:
         return self.ai_service.synthesize_speech(text)
 
+    def evaluate_messages(self, messages: list) -> tuple[dict | None, int | None]:
+        """Score a finished conversation: (the model's evaluation JSON, the overall score).
+
+        No database access, so it can run beside the presence analysis and on fixed
+        transcripts when measuring how consistent the scoring is.
+        """
+        candidate_count = sum(1 for msg in messages if msg.role == MessageRole.CANDIDATE)
+        transcript = "\n".join(
+            f"{'Interviewer' if msg.role == MessageRole.AI else 'Candidate'}: {msg.content}" for msg in messages
+        )
+        system_prompt, user_prompt = self._evaluation_prompts(candidate_count, transcript)
+        result = self._merge_evaluations(self.ai_service.evaluate_with_panel(system_prompt, user_prompt))
+        return result, self._stable_overall_score(result)
+
     def finish(self) -> InterviewSession:
-        candidate_messages = [
-            msg for msg in self.session.conversation_messages if msg.role == MessageRole.CANDIDATE
-        ]
-        transcript_lines = [
-            f"{'Interviewer' if msg.role == MessageRole.AI else 'Candidate'}: {msg.content}"
-            for msg in self.session.conversation_messages
-        ]
-        transcript = "\n".join(transcript_lines) or "No conversation took place."
+        messages = list(self.session.conversation_messages)
+        candidate_messages = [msg for msg in messages if msg.role == MessageRole.CANDIDATE]
 
         evaluation: SessionEvaluation | None = None
         if not candidate_messages:
             # Nothing was actually answered - do not ask the model to invent a score.
             score = 0
         else:
-            # Keep the words "questions"/"generate" out of this prompt: the offline
-            # MockLLMProvider keys on them to decide it is producing a question set.
-            system_prompt = (
-                "You are a strict, consistent senior technical interviewer evaluating a completed live interview. "
-                "Evaluate ONLY what the candidate actually said - ignore the interviewer's own statements. "
-                "Return only valid JSON with exactly these keys:\n"
-                "- score, correctness, depth, clarity, terminology: integers from 0 to 100\n"
-                "- feedback: a 3-5 sentence overall assessment citing specific things the candidate said\n"
-                "- strengths: JSON array of short strings, one strength per item\n"
-                "- improvements: JSON array of short, actionable strings, one per item\n"
-                "- question_breakdown: JSON array with one object per interviewer question the candidate "
-                "engaged with, in order: {\"topic\": short name of what was asked, \"score\": 0-100 integer, "
-                "\"comment\": 1-2 sentences on how well that specific answer held up}\n"
-                "Scoring rubric (apply strictly):\n"
-                "- 0-20: no substantive answers, off-topic, or one-word replies\n"
-                "- 21-45: superficial answers, vague generalities, little technical content\n"
-                "- 46-65: partially correct answers with some detail but notable gaps\n"
-                "- 66-85: solid, mostly correct answers with concrete detail and reasoning\n"
-                "- 86-100: exceptional depth, precise terminology, examples and trade-offs\n"
-                "Base every sub-score on concrete evidence from the transcript. Do not reward answer length alone.\n"
-                "Greetings, filler and requests to repeat are not answers - do not score them as content.\n"
-                f"The interview was conducted in {self.language_name}. Judge the substance, never the language "
-                f"itself, and write every text field (feedback, strengths, improvements, topic, comment) "
-                f"in {self.language_name}."
-            )
-            user_prompt = (
-                f"Interview type: live conversation\n"
-                f"Difficulty: {self.session.difficulty}\n"
-                f"Number of candidate answers: {len(candidate_messages)}\n"
-                f"Transcript:\n{transcript}"
-            )
-
             # Both are slow network calls with no DB access, so run them side by side: the
             # presence analysis then adds no wait on top of the evaluation.
             with ThreadPoolExecutor(max_workers=2) as pool:
-                evaluation_future = pool.submit(self.ai_service._complete_json_with_fallback, system_prompt, user_prompt)
+                evaluation_future = pool.submit(self.evaluate_messages, messages)
                 presence_future = pool.submit(self._analyze_presence)
             try:
-                result = evaluation_future.result()
-                score = self._stable_overall_score(result)
+                result, score = evaluation_future.result()
                 evaluation = self._build_evaluation(result, score)
             except Exception:
                 logger.exception("Final evaluation failed for session_id=%s", self.session.id)
@@ -309,6 +287,40 @@ class LiveInterviewService:
         self.db.commit()
         self.db.refresh(self.session)
         return self.session
+
+    def _evaluation_prompts(self, candidate_count: int, transcript: str) -> tuple[str, str]:
+        # Keep the words "questions"/"generate" out of this prompt: the offline
+        # MockLLMProvider keys on them to decide it is producing a question set.
+        system_prompt = (
+            "You are a strict, consistent senior technical interviewer evaluating a completed live interview. "
+            "Evaluate ONLY what the candidate actually said - ignore the interviewer's own statements. "
+            "Return only valid JSON with exactly these keys:\n"
+            "- score, correctness, depth, clarity, terminology: integers from 0 to 100\n"
+            "- feedback: a 3-5 sentence overall assessment citing specific things the candidate said\n"
+            "- strengths: JSON array of short strings, one strength per item\n"
+            "- improvements: JSON array of short, actionable strings, one per item\n"
+            "- question_breakdown: JSON array with one object per interviewer question the candidate "
+            "engaged with, in order: {\"topic\": short name of what was asked, \"score\": 0-100 integer, "
+            "\"comment\": 1-2 sentences on how well that specific answer held up}\n"
+            "Scoring rubric (apply strictly):\n"
+            "- 0-20: no substantive answers, off-topic, or one-word replies\n"
+            "- 21-45: superficial answers, vague generalities, little technical content\n"
+            "- 46-65: partially correct answers with some detail but notable gaps\n"
+            "- 66-85: solid, mostly correct answers with concrete detail and reasoning\n"
+            "- 86-100: exceptional depth, precise terminology, examples and trade-offs\n"
+            "Base every sub-score on concrete evidence from the transcript. Do not reward answer length alone.\n"
+            "Greetings, filler and requests to repeat are not answers - do not score them as content.\n"
+            f"The interview was conducted in {self.language_name}. Judge the substance, never the language "
+            f"itself, and write every text field (feedback, strengths, improvements, topic, comment) "
+            f"in {self.language_name}."
+        )
+        user_prompt = (
+            f"Interview type: live conversation\n"
+            f"Difficulty: {self.session.difficulty}\n"
+            f"Number of candidate answers: {candidate_count}\n"
+            f"Transcript:\n{transcript}"
+        )
+        return system_prompt, user_prompt
 
     def _analyze_presence(self) -> dict | None:
         """Describe observable on-camera behaviour from the sampled webcam frames.
@@ -367,6 +379,27 @@ class LiveInterviewService:
             improvements=_as_string_list(result.get("improvements")),
             question_breakdown=_as_breakdown(result.get("question_breakdown")),
         )
+
+    @staticmethod
+    def _merge_evaluations(results: list[dict]) -> dict | None:
+        """One report from several independent evaluations of the same transcript.
+
+        The numbers are averaged so no single run's drift (or one model's harsher scale)
+        decides the score; the written feedback comes from the first, preferred evaluator.
+        """
+        if not results:
+            return None
+        merged = dict(results[0])
+        for key in _SCORE_KEYS:
+            values = []
+            for result in results:
+                try:
+                    values.append(max(0.0, min(100.0, float(result[key]))))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if values:
+                merged[key] = round(sum(values) / len(values))
+        return merged
 
     @staticmethod
     def _stable_overall_score(result: object) -> int | None:

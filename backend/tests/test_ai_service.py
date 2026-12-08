@@ -40,7 +40,8 @@ class FakeProvider:
     def converse(self, messages, image_data_url, image_caption=None):
         return self._answer()
 
-    def complete_json(self, system_prompt, user_prompt):
+    def complete_json(self, system_prompt, user_prompt, temperature=None):
+        self.temperature = temperature
         return self._answer()
 
 
