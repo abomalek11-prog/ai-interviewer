@@ -44,6 +44,25 @@ FAST_EVAL_TIMEOUT_SECONDS = 25
 EVAL_TEMPERATURE = 0.0
 FAST_TURN_TIMEOUT_SECONDS = 15
 
+# Put in front of the candidate's words when they shared something this turn but no model
+# could look at it (vision models overloaded or timing out). Without it the text-only model
+# sees no image and tells the candidate they "forgot to share", which is false.
+IMAGE_UNSEEN_NOTE = (
+    "[The candidate shared their screen with you this turn, but a technical problem kept you from "
+    "seeing it. Do not suggest they forgot to share or that nothing was shared. In one short "
+    "sentence say you couldn't see their screen just now, then ask them to read out or describe "
+    "the relevant part, or to keep it shared and ask again in a moment.]"
+)
+
+
+def with_unseen_image_note(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy of the messages with IMAGE_UNSEEN_NOTE before the candidate's last words."""
+    if not messages or messages[-1].get("role") != "user":
+        return list(messages)
+    last = messages[-1]
+    return [*messages[:-1], {**last, "content": f"{IMAGE_UNSEEN_NOTE}\n{last['content']}"}]
+
+
 IMAGE_CAPTION_SCREEN = (
     "[Attached: a screenshot of the candidate's shared screen, taken as they finished speaking. "
     "This reply is spoken aloud: at most 3 short sentences - name the single most important issue "
@@ -269,8 +288,9 @@ class OpenAIProvider(BaseLLMProvider):
             if reply is not None:
                 return reply
             # No vision model could take the picture. Losing it is far better than losing
-            # the turn, so answer from the words alone (and say nothing about an image).
+            # the turn, so answer from the words alone, telling the candidate it wasn't seen.
             logger.warning("No vision model available for this turn; answering text-only")
+            messages = with_unseen_image_note(messages)
         return self._complete_reply(self.model, list(messages), settings.AI_REASONING_CHAT)
 
     def _converse_with_image(
@@ -709,6 +729,7 @@ class AIService:
             return self.provider.converse(messages, image_data_url, image_caption)
 
         profiles = self._ordered_profiles()
+        vision = None
         if image_data_url:
             # The screenshot goes to the first profile that can see (Groq can't); it walks its
             # vision models and, failing them, answers from the words. Later profiles answer
@@ -722,8 +743,11 @@ class AIService:
         for index, profile in enumerate(profiles):
             try:
                 provider = self._build_provider(profile)
-                image = image_data_url if index == 0 else None
-                return provider.converse(messages, image, image_caption)
+                if image_data_url and (index > 0 or vision is None):
+                    # This profile won't look at the picture, so the reply must not pretend
+                    # nothing was shared.
+                    return provider.converse(with_unseen_image_note(messages), None, None)
+                return provider.converse(messages, image_data_url, image_caption)
             except (RateLimitError, APITimeoutError, APIConnectionError, APIError, EmptyCompletionError) as exc:
                 last_error = exc
                 logger.warning(
