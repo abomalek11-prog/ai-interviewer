@@ -248,7 +248,7 @@ def test_fast_providers_cap_a_spoken_turn():
 def test_text_only_groq_answers_a_screenshot_turn_from_words():
     provider, completions = _provider(GROQ_URL, "openai/gpt-oss-120b")
     assert provider.converse([{"role": "user", "content": "done"}], IMAGE) == "ok"
-    assert completions.requests[0]["messages"][-1]["content"] == "done"
+    assert completions.requests[0]["messages"][-1]["content"] == f"{ai_service.IMAGE_UNSEEN_NOTE}\ndone"
 
 
 def test_inline_thinking_is_stripped():
@@ -394,3 +394,42 @@ def test_merge_ignores_missing_or_bad_numbers():
     )
     assert merged == {"score": 70, "depth": 50, "feedback": "a"}
     assert LiveInterviewService._merge_evaluations([]) is None
+
+
+# --- screen share that no model could see -----------------------------------------------
+
+
+class _RecordingMessages(FakeProvider):
+    def converse(self, messages, image_data_url, image_caption=None):
+        self.messages, self.image = messages, image_data_url
+        return super().converse(messages, image_data_url, image_caption)
+
+
+def test_unseen_screen_share_is_admitted_by_the_fallback_profile(free_stack):
+    free_stack.update(
+        gemini=FakeProvider(error=_api_error(RateLimitError, 429)),
+        groq=_RecordingMessages(reply="I couldn't see your screen just now"),
+    )
+
+    reply = AIService().converse([{"role": "user", "content": "here's my code"}], IMAGE, ai_service.IMAGE_CAPTION_SCREEN)
+
+    assert reply == "I couldn't see your screen just now"
+    groq = free_stack["groq"]
+    assert groq.image is None
+    assert groq.messages[-1]["content"] == f"{ai_service.IMAGE_UNSEEN_NOTE}\nhere's my code"
+
+
+def test_screen_share_with_no_vision_profile_is_admitted(free_stack, monkeypatch):
+    monkeypatch.setitem(vars(settings), "ai_model_profiles", [_profile("groq", "groq", vision_model="")])
+    free_stack.update(groq=_RecordingMessages(reply="ok"))
+
+    AIService().converse([{"role": "user", "content": "look"}], IMAGE, ai_service.IMAGE_CAPTION_SCREEN)
+
+    assert free_stack["groq"].image is None
+    assert free_stack["groq"].messages[-1]["content"].startswith(ai_service.IMAGE_UNSEEN_NOTE)
+
+
+def test_turn_without_an_image_gets_no_unseen_note(free_stack):
+    free_stack.update(groq=_RecordingMessages(reply="ok"))
+    AIService().converse([{"role": "user", "content": "hi"}])
+    assert free_stack["groq"].messages[-1]["content"] == "hi"

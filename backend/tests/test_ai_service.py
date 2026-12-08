@@ -187,12 +187,13 @@ def test_text_only_model_rejecting_snapshot_retries_without_it(monkeypatch):
     assert reply == "Answer without the picture."
     first, second = completions.requests
     assert isinstance(first["messages"][-1]["content"], list)  # image attached
-    assert second["messages"][-1]["content"] == "here is my code"  # retried as plain text
+    unseen = f"{ai_service.IMAGE_UNSEEN_NOTE}\nhere is my code"
+    assert second["messages"][-1]["content"] == unseen  # retried as plain text, admitting it
 
     # Remembered: the next turn skips the image instead of paying for another rejection.
     assert provider.converse(turn, "data:image/jpeg;base64,AAAA") == "Next turn."
     assert len(completions.requests) == 3
-    assert completions.requests[2]["messages"][-1]["content"] == "here is my code"
+    assert completions.requests[2]["messages"][-1]["content"] == unseen
 
 
 def test_spoken_turns_skip_reasoning_for_speed():
@@ -234,8 +235,10 @@ def test_when_no_vision_model_works_the_turn_is_answered_from_words(monkeypatch)
     assert reply == "Tell me more about your approach."
     fallback = completions.requests[1]
     assert fallback["model"] == "text-model"
-    # No caption: the model must not be told about a screenshot it can't see.
-    assert fallback["messages"][-1]["content"] == "Done."
+    # No image and no caption it can't act on - but it is told the screen went unseen, so it
+    # doesn't tell the candidate they forgot to share.
+    assert fallback["messages"][-1]["content"] == f"{ai_service.IMAGE_UNSEEN_NOTE}\nDone."
+    assert "image_url" not in str(fallback["messages"])
 
 
 def test_image_analysis_walks_vision_models_and_parses_json(monkeypatch):
