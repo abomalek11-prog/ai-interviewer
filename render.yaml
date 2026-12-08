@@ -29,6 +29,12 @@ services:
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
+      # Email (password reset codes). Render's free plan blocks SMTP, so mail goes through
+      # Brevo's HTTPS API; SMTP_FROM_EMAIL must be a sender verified in Brevo.
+      - key: BREVO_API_KEY
+        sync: false
+      - key: SMTP_FROM_EMAIL
+        sync: false
       - key: OPENROUTER_MODELS
         value: nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3-super-120b-a12b:free,openrouter/free
       - key: BACKEND_CORS_ORIGINS

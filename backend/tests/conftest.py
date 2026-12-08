@@ -12,6 +12,7 @@ os.environ.update(
         "GEMINI_API_KEY": "",
         "AI_MODEL_PROFILES": "",
         "SMTP_HOST": "",
+        "BREVO_API_KEY": "",
         "SECRET_KEY": "test-secret-key-not-for-production",
     }
 )

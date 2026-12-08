@@ -133,6 +133,10 @@ class Settings(BaseSettings):
     SMTP_USERNAME: str | None = None
     SMTP_PASSWORD: str | None = None
     SMTP_FROM_EMAIL: str = "no-reply@interviewai.app"
+    EMAIL_FROM_NAME: str = "InterviewAI"
+    # Brevo transactional email over HTTPS (free: 300 emails/day). Preferred over SMTP, which
+    # Render's free plan blocks. SMTP_FROM_EMAIL must be a sender verified in Brevo.
+    BREVO_API_KEY: str | None = None
 
     @field_validator("DATABASE_URL")
     @classmethod
