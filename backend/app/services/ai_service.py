@@ -34,9 +34,10 @@ REQUEST_TIMEOUT_SECONDS = 60
 # The end-of-interview evaluation reasons over the whole transcript and regularly needs
 # ~60s. At the conversational timeout it was cut off and retried, doubling the wait.
 EVAL_TIMEOUT_SECONDS = 150
-# Groq and Gemini finish the same evaluation in ~6s. When one stalls (seen: gemini-3.5-flash
-# hanging the full 150s under load), the next model should get its turn far sooner.
-FAST_EVAL_TIMEOUT_SECONDS = 45
+# Groq and Gemini finish the same evaluation in ~6-9s. Under free-tier load a Gemini model
+# can hang instead (seen: two in a row each running out a 45s cap, a 124s report), so the
+# next model gets its turn much sooner.
+FAST_EVAL_TIMEOUT_SECONDS = 25
 FAST_TURN_TIMEOUT_SECONDS = 15
 
 IMAGE_CAPTION_SCREEN = (

@@ -63,7 +63,8 @@ def test_groq_and_gemini_keys_become_profiles():
     assert all(p["base_url"] == GROQ_URL and p["api_key"] == "gsk" for p in groq)
     # Groq can't see images: an empty vision list, never OpenAI's model name.
     assert all(p["vision_model"] == "" for p in groq)
-    assert [p["model"] for p in gemini] == ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.5-flash"]
+    # flash-lite leads: the flash alias was overloaded or stalled in every real run.
+    assert [p["model"] for p in gemini] == ["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash"]
     # Screenshots go to the fast vision list first, whichever Gemini profile handles the turn.
     assert all(p["vision_model"].startswith("gemini-flash-lite-latest") for p in gemini)
 
@@ -92,6 +93,18 @@ def test_evaluation_goes_to_gemini_first(free_stack):
     free_stack.update(groq=FakeProvider(reply={"by": "groq"}), gemini=FakeProvider(reply={"by": "gemini"}))
     assert AIService()._complete_json_with_fallback("sys", "user") == {"by": "gemini"}
     assert free_stack["groq"].calls == 0
+
+
+def test_evaluation_starts_on_flash_lite_with_default_settings():
+    from tests.test_config import make_settings as config_settings
+
+    profiles = config_settings(GROQ_API_KEY="gsk", GEMINI_API_KEY="gem").ai_model_profiles
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(vars(settings), "ai_model_profiles", profiles)
+        order = [p["id"] for p in AIService()._ordered_profiles("eval")]
+    assert order[0] == "gemini:gemini-flash-lite-latest"
+    # When every Gemini model is down, Groq (fast, refuses at once when over budget) comes next.
+    assert order[3].startswith("groq:")
 
 
 def test_screenshot_turn_skips_groq_for_a_vision_profile(free_stack):
