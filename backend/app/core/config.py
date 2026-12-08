@@ -104,6 +104,15 @@ class Settings(BaseSettings):
     # an over-budget request at once instead of hanging.
     AI_CHAT_PROVIDER_ORDER: str = "groq,gemini,openrouter,openai,custom"
     AI_EVAL_PROVIDER_ORDER: str = "gemini,groq,openai,openrouter,custom"
+    # The end-of-interview score is the average of this many independent evaluations, each
+    # from a different provider (the first ones in AI_EVAL_PROVIDER_ORDER), run side by side.
+    # One model alone drifts a few points between runs, and whichever model a fallback lands
+    # on has its own scale; averaging two families keeps the same interview's score steady.
+    # 1 turns it off (a single evaluation through the fallback chain).
+    AI_EVAL_PANEL_SIZE: int = 2
+    # Once one panel member has answered, how long to keep waiting for the others before
+    # scoring with what is in, so a hanging provider does not hold up the report.
+    AI_EVAL_PANEL_GRACE_SECONDS: float = 12.0
 
     # Canned offline replies/scores when every provider fails. Fine for local demos, but in
     # production it would hand recruiters a fake evaluation as if it were real. Unset means

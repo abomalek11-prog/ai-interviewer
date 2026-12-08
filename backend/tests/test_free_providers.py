@@ -290,3 +290,107 @@ def test_transcription_tries_each_account_once(free_stack, monkeypatch):
 )
 def test_audio_container_is_detected(head, name):
     assert audio_filename(head) == name
+
+
+# --- evaluation panel (score stability) -------------------------------------------------
+
+
+def _report(value: int, feedback: str) -> dict:
+    keys = ("score", "correctness", "depth", "clarity", "terminology")
+    return {**{key: value for key in keys}, "feedback": feedback}
+
+
+class SlowProvider(FakeProvider):
+    def complete_json(self, system_prompt, user_prompt, temperature=None):
+        import time
+
+        time.sleep(0.5)
+        return super().complete_json(system_prompt, user_prompt, temperature)
+
+
+def _evaluate(messages=None):
+    from app.models.enums import MessageRole
+
+    messages = messages or [
+        SimpleNamespace(role=MessageRole.AI, content="How do idempotency keys work?"),
+        SimpleNamespace(role=MessageRole.CANDIDATE, content="The server stores the key with the result."),
+    ]
+    session = SimpleNamespace(id="s", ai_model_profile_id=None, conversation_messages=messages, difficulty="Senior")
+    return LiveInterviewService(db=None, session=session, language_tag="en-US").evaluate_messages(messages)
+
+
+def test_final_score_averages_two_providers_at_temperature_zero(free_stack):
+    free_stack.update(
+        gemini=FakeProvider(reply=_report(60, "from gemini")),
+        groq=FakeProvider(reply=_report(70, "from groq")),
+        router=FakeProvider(reply=_report(10, "router")),
+    )
+
+    result, score = _evaluate()
+
+    assert score == 65
+    assert {result[key] for key in ("correctness", "depth", "clarity", "terminology")} == {65}
+    # Written feedback comes from the preferred evaluator, not a blend.
+    assert result["feedback"] == "from gemini"
+    assert free_stack["gemini"].temperature == free_stack["groq"].temperature == 0.0
+    assert free_stack["router"].calls == 0
+
+
+def test_panel_member_failure_falls_back_to_the_other(free_stack):
+    free_stack.update(
+        gemini=FakeProvider(error=_api_error(RateLimitError, 429)),
+        groq=FakeProvider(reply=_report(70, "from groq")),
+        router=FakeProvider(reply=_report(10, "router")),
+    )
+
+    result, score = _evaluate()
+
+    assert score == 70 and result["feedback"] == "from groq"
+    assert free_stack["router"].calls == 0
+
+
+def test_whole_panel_failing_hands_over_to_the_remaining_providers(free_stack):
+    free_stack.update(
+        gemini=FakeProvider(error=_api_error(RateLimitError, 429)),
+        groq=FakeProvider(reply=["not", "an", "object"]),
+        router=FakeProvider(reply=_report(40, "router")),
+    )
+
+    assert _evaluate()[1] == 40
+
+
+def test_slow_panel_member_does_not_hold_up_the_report(free_stack, monkeypatch):
+    monkeypatch.setattr(settings, "AI_EVAL_PANEL_GRACE_SECONDS", 0.05)
+    free_stack.update(
+        gemini=SlowProvider(reply=_report(60, "slow gemini")),
+        groq=FakeProvider(reply=_report(70, "from groq")),
+        router=FakeProvider(reply=_report(10, "router")),
+    )
+
+    result, score = _evaluate()
+
+    assert score == 70 and result["feedback"] == "from groq"
+
+
+def test_panel_of_one_uses_a_single_evaluation(free_stack, monkeypatch):
+    monkeypatch.setattr(settings, "AI_EVAL_PANEL_SIZE", 1)
+    free_stack.update(gemini=FakeProvider(reply=_report(60, "g")), groq=FakeProvider(reply=_report(70, "q")))
+
+    assert _evaluate()[1] == 60
+    assert free_stack["groq"].calls == 0
+
+
+def test_panel_failing_everywhere_in_production_raises(free_stack, production):
+    error = _api_error(RateLimitError, 429)
+    free_stack.update(gemini=FakeProvider(error=error), groq=FakeProvider(error=error), router=FakeProvider(error=error))
+
+    with pytest.raises(AIUnavailableError):
+        _evaluate()
+
+
+def test_merge_ignores_missing_or_bad_numbers():
+    merged = LiveInterviewService._merge_evaluations(
+        [{"score": 80, "depth": "n/a", "feedback": "a"}, {"score": "60", "depth": 50, "feedback": "b"}]
+    )
+    assert merged == {"score": 70, "depth": 50, "feedback": "a"}
+    assert LiveInterviewService._merge_evaluations([]) is None
